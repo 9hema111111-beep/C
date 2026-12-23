@@ -1,12 +1,12 @@
-name: Build Thabat Android APK
+name: Patch Thabat APK
 
 on:
   push:
-    branches: [ "main", "master" ]
+    branches: [ main, master ]
   workflow_dispatch:
 
 jobs:
-  build:
+  patch:
     runs-on: ubuntu-latest
 
     steps:
@@ -19,21 +19,53 @@ jobs:
           distribution: 'temurin'
           java-version: '17'
 
-      - name: Install Android SDK 34
+      - name: Patch index.html inside APK & Re-sign
         run: |
-          yes | "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" --licenses > /dev/null
-          "$ANDROID_HOME/cmdline-tools/latest/bin/sdkmanager" "platforms;android-34" "build-tools;34.0.0"
+          set -e
+          mkdir -p /tmp/work /tmp/apk_src /tmp/upd_src
 
-      - name: Set up Gradle
-        uses: gradle/actions/setup-gradle@v4
-        with:
-          gradle-version: '8.7'
+          APK_ZIP=$(find . -maxdepth 2 -name "*thabat-debug-apk*.zip" | head -n 1)
+          if [ -n "$APK_ZIP" ]; then
+            unzip -o -q "$APK_ZIP" -d /tmp/apk_src
+          elif [ -f "app-debug.apk" ]; then
+            cp app-debug.apk /tmp/apk_src/app-debug.apk
+          else
+            echo "ERROR: Original app-debug.apk or thabat-debug-apk zip not found!"
+            ls -la
+            exit 1
+          fi
+          ORIG_APK=$(find /tmp/apk_src -name "*.apk" | head -n 1)
 
-      - name: Build Debug APK
-        run: ./gradlew assembleDebug --stacktrace
+          UPD_ZIP=$(find . -maxdepth 2 -name "*thabat-update-index*.zip" | head -n 1)
+          if [ -n "$UPD_ZIP" ]; then
+            unzip -o -q "$UPD_ZIP" -d /tmp/upd_src
+          elif [ -f "index.html" ]; then
+            cp index.html /tmp/upd_src/index.html
+          else
+            echo "ERROR: New index.html or thabat-update-index.zip not found!"
+            ls -la
+            exit 1
+          fi
+          NEW_HTML=$(find /tmp/upd_src -name "index.html" | head -n 1)
 
-      - name: Upload APK artifact
-        uses: actions/upload-artifact@v4
-        with:
-          name: thabat-debug-apk
-          path: app/build/outputs/apk/debug/app-debug.apk
+          cp "$ORIG_APK" /tmp/work/unsigned.apk
+          mkdir -p /tmp/work/assets/www
+          cp "$NEW_HTML" /tmp/work/assets/www/index.html
+          zip -d /tmp/work/unsigned.apk "META-INF/*.SF" "META-INF/*.RSA" "META-INF/*.DSA" "META-INF/MANIFEST.MF" || true
+          (cd /tmp/work && zip -u -0 unsigned.apk assets/www/index.html)
+
+          BUILD_TOOLS=$(ls -d "$ANDROID_HOME/build-tools/"* | sort -V | tail -n 1)
+          "$BUILD_TOOLS/zipalign" -p -f 4 /tmp/work/unsigned.apk /tmp/work/aligned.apk
+
+          keytool -genkeypair -v \
+            -keystore /tmp/work/debug.keystore \
+            -alias androiddebugkey \
+            -storepass android \
+            -keypass android \
+            -keyalg RSA \
+            -keysize 2048 \
+            -validity 10000 \
+            -dname "CN=Android Debug,O=Android,C=US"
+
+          "$BUILD_TOOLS/apksigner" sign \
+            --ks /tmp/work
